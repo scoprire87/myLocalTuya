@@ -196,5 +196,19 @@
         "name": "Timer {index}"
       }
     }
+  },
+  "issues": {
+    "local_key_login": {
+      "title": "{name}: chiave locale non valida",
+      "description": "{name} rifiuta la sua chiave locale e non posso scaricarne una nuova perché l'accesso a Tuya è scaduto.\n\nRifai l'accesso con il QR code: Impostazioni → Dispositivi e servizi → myLocalTuya (oppure Configura → Rifai l'accesso con il QR code). Poi la chiave verrà aggiornata da sola.\n\nQuesto avviso sparisce quando il dispositivo torna raggiungibile."
+    },
+    "local_key_cloud": {
+      "title": "{name}: chiave locale non valida",
+      "description": "{name} rifiuta la sua chiave locale e il cloud Tuya non ha risposto quando ho provato a scaricarne una nuova. Riproverò fra un'ora.\n\nPuoi anche riprovare subito: myLocalTuya → Configura → Aggiorna dispositivi e chiavi dal cloud.\n\nQuesto avviso sparisce quando il dispositivo torna raggiungibile."
+    },
+    "local_key_unchanged": {
+      "title": "{name}: chiave locale non valida",
+      "description": "{name} rifiuta la chiave locale anche dopo averla riscaricata dal cloud Tuya.\n\nDi solito succede se il dispositivo è stato riassociato nell'app Smart Life (o a un altro account) e il cloud non è ancora aggiornato, oppure se ha cambiato versione di protocollo. Prova a togliere e ridare corrente al dispositivo, poi myLocalTuya → Configura → Aggiorna dispositivi e chiavi dal cloud.\n\nQuesto avviso sparisce quando il dispositivo torna raggiungibile."
+    }
   }
 }

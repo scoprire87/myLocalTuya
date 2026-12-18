@@ -196,5 +196,19 @@
         "name": "Timer {index}"
       }
     }
+  },
+  "issues": {
+    "local_key_login": {
+      "title": "{name}: local key rejected",
+      "description": "{name} rejects its local key and a new one cannot be downloaded because the Tuya login expired.\n\nLog in again with the QR code: Settings → Devices & services → myLocalTuya (or Configure → Log in again with the QR code). The key is then updated automatically.\n\nThis warning disappears when the device is reachable again."
+    },
+    "local_key_cloud": {
+      "title": "{name}: local key rejected",
+      "description": "{name} rejects its local key and the Tuya cloud did not answer when a new one was requested. It will be retried in an hour.\n\nYou can retry now: myLocalTuya → Configure → Refresh devices and keys from the cloud.\n\nThis warning disappears when the device is reachable again."
+    },
+    "local_key_unchanged": {
+      "title": "{name}: local key rejected",
+      "description": "{name} rejects its local key even after downloading it again from the Tuya cloud.\n\nThis usually happens when the device was paired again in the Smart Life app (or to another account) and the cloud is not updated yet, or when its protocol version changed. Power-cycle the device, then myLocalTuya → Configure → Refresh devices and keys from the cloud.\n\nThis warning disappears when the device is reachable again."
+    }
   }
 }

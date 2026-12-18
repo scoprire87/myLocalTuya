@@ -143,3 +143,56 @@ async def test_cloud_calls_are_serialized(hass: HomeAssistant, fake_tuya) -> Non
         )
     assert active["max"] == 1
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def _setup_with_rejected_key(hass, fake_tuya, fetch):
+    """Plug whose local key is rejected (wrong protocol for every version)."""
+    from homeassistant.helpers import issue_registry as ir
+
+    fake_tuya.state = {"plug1": {"1": True}, "bulb1": {"20": True}, "ac1": {"1": True}}
+    fake_tuya.accepted_version = 9.9  # every attempt -> "914 check key"
+    entry = _entry()
+    entry.add_to_hass(hass)
+    with (
+        patch.object(TuyaCloud, "fetch_devices", fetch),
+        patch("custom_components.mylocaltuya.device.FAILURES_BEFORE_CLOUD_REFRESH", 1),
+        patch("custom_components.mylocaltuya.device.RECONNECT_MIN_DELAY", 0.01),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        issue_id = f"local_key_{entry.entry_id}_plug1"
+        await _wait(
+            hass, lambda: ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+        )
+    return entry, ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+
+
+async def test_issue_when_login_expired(hass: HomeAssistant, fake_tuya) -> None:
+    def _expired(self, only=None):
+        raise CloudAuthError("network error:(1010) token is expired")
+
+    entry, issue = await _setup_with_rejected_key(hass, fake_tuya, _expired)
+    assert issue.translation_key == "local_key_login"
+    assert issue.translation_placeholders == {"name": "Presa"}
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_issue_when_cloud_has_same_key(hass: HomeAssistant, fake_tuya) -> None:
+    def _same(self, only=None):
+        return [dict(_entry().data["devices"]["plug1"])]
+
+    entry, issue = await _setup_with_rejected_key(hass, fake_tuya, _same)
+    assert issue.translation_key == "local_key_unchanged"
+
+    # The device accepts the key again -> the warning goes away
+    from homeassistant.helpers import issue_registry as ir
+
+    fake_tuya.accepted_version = None
+    entry.runtime_data.devices["plug1"]._poke()  # noqa: SLF001
+    await _wait(
+        hass,
+        lambda: ir.async_get(hass).async_get_issue(
+            DOMAIN, f"local_key_{entry.entry_id}_plug1"
+        )
+        is None,
+    )
+    await hass.config_entries.async_unload(entry.entry_id)

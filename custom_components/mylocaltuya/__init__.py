@@ -10,7 +10,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, issue_registry as ir
 
 from .cloud import CloudAuthError, CloudError, TuyaCloud
 from .const import (
@@ -22,6 +22,7 @@ from .const import (
     CONF_TOKEN_INFO,
     CONF_USER_CODE,
     DEV_HOST,
+    DEV_LOCAL_KEY,
     DEV_MANUAL_HOST,
     DEV_NODE_ID,
     DEV_PARENT,
@@ -102,6 +103,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyLocalTuyaConfigEntry) 
     @callback
     def need_refresh(dev_id: str) -> None:
         if runtime.cloud_auth_failed:
+            async_key_issue(hass, entry, dev_id, KEY_ISSUE_LOGIN)
             return
         now = time.monotonic()
         last = runtime.last_refresh.get(dev_id)
@@ -112,7 +114,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyLocalTuyaConfigEntry) 
             "%s: local key rejected, fetching a new one from the cloud", dev_id
         )
         entry.async_create_background_task(
-            hass, async_refresh_from_cloud(hass, entry, {dev_id}), "mylocaltuya_refresh"
+            hass, async_refresh_key(hass, entry, dev_id), "mylocaltuya_refresh"
         )
 
     @callback
@@ -170,6 +172,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyLocalTuyaConfigEntry) 
                 dev_entry.id, remove_config_entry_id=entry.entry_id
             )
 
+    # Warnings about rejected local keys disappear once the device is back,
+    # and those of devices no longer configured are dropped.
+    issues = ir.async_get(hass)
+    prefix = f"local_key_{entry.entry_id}_"
+    for domain, issue_id in list(issues.issues):
+        if (
+            domain == DOMAIN
+            and issue_id.startswith(prefix)
+            and issue_id[len(prefix) :] not in runtime.devices
+        ):
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
+    for device in runtime.devices.values():
+        if isinstance(device, TuyaLocalDevice):
+            entry.async_on_unload(
+                device.async_add_listener(_clear_issue_when_available(hass, entry, device))
+            )
+
     for device in runtime.devices.values():
         if isinstance(device, TuyaLocalDevice):
             device.async_start()
@@ -181,6 +200,70 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyLocalTuyaConfigEntry) 
         hass, async_remove_deleted_devices(hass, entry), "mylocaltuya_sync"
     )
     return True
+
+
+KEY_ISSUE_LOGIN = "login"  # key rejected, Tuya login expired
+KEY_ISSUE_CLOUD = "cloud"  # key rejected, cloud unreachable
+KEY_ISSUE_UNCHANGED = "unchanged"  # key rejected, the cloud has no newer key
+
+
+def _key_issue_id(entry: ConfigEntry, dev_id: str) -> str:
+    return f"local_key_{entry.entry_id}_{dev_id}"
+
+
+@callback
+def async_key_issue(
+    hass: HomeAssistant, entry: ConfigEntry, dev_id: str, reason: str
+) -> None:
+    """Warn (in Settings > Repairs) that a device rejects its local key."""
+    issue_id = _key_issue_id(entry, dev_id)
+    name = entry.data[CONF_DEVICES].get(dev_id, {}).get("name") or dev_id
+    existing = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    if existing is not None and existing.translation_key == f"local_key_{reason}":
+        return
+    _LOGGER.warning("%s: local key rejected (%s)", name, reason)
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        is_fixable=False,
+        is_persistent=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key=f"local_key_{reason}",
+        translation_placeholders={"name": name},
+    )
+
+
+def _clear_issue_when_available(
+    hass: HomeAssistant, entry: ConfigEntry, device: TuyaBaseDevice
+):
+    issue_id = _key_issue_id(entry, device.id)
+
+    @callback
+    def _check() -> None:
+        if device.available and ir.async_get(hass).async_get_issue(DOMAIN, issue_id):
+            ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+    return _check
+
+
+async def async_refresh_key(
+    hass: HomeAssistant, entry: ConfigEntry, dev_id: str
+) -> None:
+    """Get a new local key from the cloud; warn the user if that is not possible."""
+    old_key = entry.data[CONF_DEVICES].get(dev_id, {}).get(DEV_LOCAL_KEY)
+    fetched = await async_refresh_from_cloud(hass, entry, {dev_id})
+    new = next((d for d in fetched if d.get("id") == dev_id), None)
+    if new is not None and new.get(DEV_LOCAL_KEY) != old_key:
+        return  # new key stored, the device reconnects with it
+    runtime: RuntimeData | None = getattr(entry, "runtime_data", None)
+    if new is not None:
+        reason = KEY_ISSUE_UNCHANGED
+    elif runtime is not None and runtime.cloud_auth_failed:
+        reason = KEY_ISSUE_LOGIN
+    else:
+        reason = KEY_ISSUE_CLOUD
+    async_key_issue(hass, entry, dev_id, reason)
 
 
 @callback
