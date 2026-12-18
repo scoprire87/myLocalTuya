@@ -61,5 +61,7 @@ RECONNECT_MAX_DELAY = 60
 # fresh local key (rate limited by CLOUD_REFRESH_MIN_INTERVAL).
 FAILURES_BEFORE_CLOUD_REFRESH = 3
 CLOUD_REFRESH_MIN_INTERVAL = 3600
+# After a cloud error (not an expired login) wait this long before retrying.
+CLOUD_ERROR_BACKOFF = 600
 # How long the config flow waits for UDP broadcasts to find IP/version.
 DISCOVERY_WAIT = 8

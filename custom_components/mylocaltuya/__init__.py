@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import logging
 import time
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 
-from .cloud import CloudError, TuyaCloud
+from .cloud import CloudAuthError, CloudError, TuyaCloud
 from .const import (
+    CLOUD_ERROR_BACKOFF,
     CLOUD_REFRESH_MIN_INTERVAL,
     CONF_DEVICES,
     CONF_ENDPOINT,
@@ -57,6 +60,13 @@ class RuntimeData:
     devices: dict[str, TuyaBaseDevice] = field(default_factory=dict)
     plans: dict[TuyaBaseDevice, list[Plan]] = field(default_factory=dict)
     last_refresh: dict[str, float] = field(default_factory=dict)
+    # One cloud call at a time: every call may rotate the refresh token,
+    # parallel calls with the same old token would invalidate each other.
+    cloud_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Set when the Tuya login expired: no more cloud calls until a new login
+    cloud_auth_failed: bool = False
+    # After a cloud error, wait before trying again
+    cloud_paused_until: float = 0.0
 
 
 type MyLocalTuyaConfigEntry = ConfigEntry[RuntimeData]
@@ -91,6 +101,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyLocalTuyaConfigEntry) 
 
     @callback
     def need_refresh(dev_id: str) -> None:
+        if runtime.cloud_auth_failed:
+            return
         now = time.monotonic()
         last = runtime.last_refresh.get(dev_id)
         if last is not None and now - last < CLOUD_REFRESH_MIN_INTERVAL:
@@ -132,17 +144,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyLocalTuyaConfigEntry) 
         runtime.plans[device] = plan_entities(conf.get("category", ""), device.spec)
 
     # Register devices up front: hubs without entities must exist for via_device
+    # (gateways come first in runtime.devices, so a parent is always known
+    # before its children)
     registry = dr.async_get(hass)
+    registry_ids: dict[str, str] = {}
     for device in runtime.devices.values():
         parent = device.conf.get(DEV_PARENT) if device.conf.get(DEV_SUB) else None
-        registry.async_get_or_create(
+        dev_entry = registry.async_get_or_create(
             config_entry_id=entry.entry_id,
             identifiers={(DOMAIN, device.id)},
             name=device.name,
             manufacturer="Tuya",
             model=device.conf.get(DEV_PRODUCT_NAME) or None,
-            via_device=(DOMAIN, parent) if parent in runtime.devices else None,
         )
+        registry_ids[device.id] = dev_entry.id
+        via = registry_ids.get(parent or "")
+        if dev_entry.via_device_id != via:
+            registry.async_update_device(dev_entry.id, via_device_id=via)
 
     # Drop registry devices that are no longer configured
     for dev_entry in dr.async_entries_for_config_entry(registry, entry.entry_id):
@@ -165,16 +183,76 @@ async def async_setup_entry(hass: HomeAssistant, entry: MyLocalTuyaConfigEntry) 
     return True
 
 
+@callback
+def _async_store_token(
+    hass: HomeAssistant, entry: ConfigEntry, token: dict[str, Any]
+) -> None:
+    """Save a (refreshed) token in the entry."""
+    if hass.config_entries.async_get_entry(entry.entry_id) is None:
+        return
+    if entry.data.get(CONF_TOKEN_INFO) != token:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_TOKEN_INFO: token}
+        )
+
+
+async def async_cloud_call(
+    hass: HomeAssistant, entry: ConfigEntry, method: str, *args: Any
+) -> Any:
+    """Run a TuyaCloud method in the executor, safely.
+
+    - one call at a time per entry;
+    - a refreshed token is stored as soon as the SDK gets it (Tuya rotates
+      the refresh token, losing it means "token is expired" forever);
+    - an expired login stops all cloud calls and asks for a new QR login;
+    - after any other error the cloud is left alone for a while.
+    """
+    runtime: RuntimeData | None = getattr(entry, "runtime_data", None)
+    if runtime is not None:
+        if runtime.cloud_auth_failed:
+            raise CloudAuthError("Tuya login expired, a new QR login is needed")
+        if time.monotonic() < runtime.cloud_paused_until:
+            raise CloudError("Tuya cloud paused after a recent error")
+    lock = runtime.cloud_lock if runtime is not None else asyncio.Lock()
+
+    async with lock:
+        token = dict(entry.data[CONF_TOKEN_INFO])
+        user_code = entry.data[CONF_USER_CODE]
+        terminal_id = entry.data[CONF_TERMINAL_ID]
+        endpoint = entry.data[CONF_ENDPOINT]
+
+        def on_refresh(new_token: dict[str, Any]) -> None:
+            # Called in the executor thread by the SDK
+            hass.loop.call_soon_threadsafe(_async_store_token, hass, entry, new_token)
+
+        def run() -> tuple[TuyaCloud, Any]:
+            cloud = TuyaCloud(user_code, terminal_id, endpoint, token, on_refresh)
+            return cloud, getattr(cloud, method)(*args)
+
+        try:
+            cloud, result = await hass.async_add_executor_job(run)
+        except CloudAuthError as err:
+            if runtime is not None and not runtime.cloud_auth_failed:
+                runtime.cloud_auth_failed = True
+                _LOGGER.warning(
+                    "Tuya login expired (%s): cloud access stopped. Local control "
+                    "keeps working; log in again with the QR code to restore it",
+                    err,
+                )
+                entry.async_start_reauth(hass)
+            raise
+        except CloudError:
+            if runtime is not None:
+                runtime.cloud_paused_until = time.monotonic() + CLOUD_ERROR_BACKOFF
+            raise
+        _async_store_token(hass, entry, cloud.token_info)
+    return result
+
+
 async def async_remove_deleted_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Remove devices that are no longer in the Tuya account."""
-    cloud = TuyaCloud(
-        entry.data[CONF_USER_CODE],
-        entry.data[CONF_TERMINAL_ID],
-        entry.data[CONF_ENDPOINT],
-        entry.data[CONF_TOKEN_INFO],
-    )
     try:
-        in_cloud = await hass.async_add_executor_job(cloud.list_device_ids)
+        in_cloud = await async_cloud_call(hass, entry, "list_device_ids")
     except CloudError as err:
         _LOGGER.debug("Cannot check removed devices: %s", err)
         return
@@ -191,7 +269,6 @@ async def async_remove_deleted_devices(hass: HomeAssistant, entry: ConfigEntry) 
         data={
             **entry.data,
             CONF_DEVICES: {i: c for i, c in configured.items() if i not in removed},
-            CONF_TOKEN_INFO: cloud.token_info,
         },
     )
     hass.config_entries.async_schedule_reload(entry.entry_id)
@@ -234,14 +311,10 @@ async def async_refresh_from_cloud(
     Returns the devices fetched from the cloud (all of them when `only` is
     None). Local data such as IP and protocol version is preserved.
     """
-    cloud = TuyaCloud(
-        entry.data[CONF_USER_CODE],
-        entry.data[CONF_TERMINAL_ID],
-        entry.data[CONF_ENDPOINT],
-        entry.data[CONF_TOKEN_INFO],
-    )
     try:
-        fetched = await hass.async_add_executor_job(cloud.fetch_devices, only)
+        fetched = await async_cloud_call(hass, entry, "fetch_devices", only)
+    except CloudAuthError:
+        return []  # already logged once, reauth started
     except CloudError as err:
         _LOGGER.warning("Tuya cloud refresh failed: %s", err)
         return []
@@ -259,6 +332,6 @@ async def async_refresh_from_cloud(
 
     hass.config_entries.async_update_entry(
         entry,
-        data={**entry.data, CONF_DEVICES: devices, CONF_TOKEN_INFO: cloud.token_info},
+        data={**entry.data, CONF_DEVICES: devices},
     )
     return fetched

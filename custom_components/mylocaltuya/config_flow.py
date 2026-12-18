@@ -279,7 +279,6 @@ class MyLocalTuyaOptionsFlow(OptionsFlow):
         """Initialize."""
         self._device_id: str | None = None
         self._fetched: list[dict[str, Any]] | None = None
-        self._token: dict[str, Any] | None = None
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -301,21 +300,18 @@ class MyLocalTuyaOptionsFlow(OptionsFlow):
     ) -> ConfigFlowResult:
         """Download keys and DPs again, optionally adding new devices."""
         entry = self.config_entry
-        cloud = TuyaCloud(  # only used when nothing was fetched yet
-            entry.data[CONF_USER_CODE],
-            entry.data[CONF_TERMINAL_ID],
-            entry.data[CONF_ENDPOINT],
-            entry.data[CONF_TOKEN_INFO],
-        )
         if self._fetched is None:
+            # Shared helper: one cloud call at a time, refreshed token stored
+            # immediately, expired login -> reauth.
+            from . import async_cloud_call  # noqa: PLC0415 - avoid import cycle
+
             try:
-                self._fetched = await self.hass.async_add_executor_job(
-                    cloud.fetch_devices
+                self._fetched = await async_cloud_call(
+                    self.hass, entry, "fetch_devices"
                 )
             except CloudError as err:
                 _LOGGER.error("Cloud refresh failed: %s", err)
                 return self.async_abort(reason="cannot_fetch_devices")
-            self._token = cloud.token_info
         fetched = self._fetched
 
         candidates = candidate_devices(fetched)
@@ -347,7 +343,7 @@ class MyLocalTuyaOptionsFlow(OptionsFlow):
         }
         self.hass.config_entries.async_update_entry(
             entry,
-            data={**entry.data, CONF_DEVICES: devices, CONF_TOKEN_INFO: self._token},
+            data={**entry.data, CONF_DEVICES: devices},
         )
         self.hass.config_entries.async_schedule_reload(entry.entry_id)
         return self.async_create_entry(data=dict(entry.options))

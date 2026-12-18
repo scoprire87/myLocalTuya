@@ -6,11 +6,13 @@ The cloud is never used to control devices.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import logging
 from typing import Any
 
-from tuya_sharing import LoginControl, Manager
+from tuya_sharing import LoginControl, Manager, SharingTokenListener
+from tuya_sharing.exceptions import ApiRequestException
 
 from .const import (
     DEV_CATEGORY,
@@ -47,6 +49,34 @@ _TYPE_ALIASES = {
 
 class CloudError(Exception):
     """Error talking to the Tuya cloud."""
+
+
+class CloudAuthError(CloudError):
+    """The stored login is no longer valid: a new QR login is needed."""
+
+
+# Tuya error codes meaning "the token / login is not valid any more"
+_AUTH_ERROR_CODES = {"1010", "1011", "1012", "1013"}
+
+
+def _is_auth_error(err: ApiRequestException) -> bool:
+    if str(err.error_code) in _AUTH_ERROR_CODES:
+        return True
+    return "token" in str(err.error_message).lower()
+
+
+class _TokenListener(SharingTokenListener):
+    """Forward refreshed tokens to whoever stores them."""
+
+    def __init__(self, callback: Callable[[dict[str, Any]], None]) -> None:
+        self._callback = callback
+
+    def update_token(self, token_info: dict[str, Any]) -> None:
+        """Called by the SDK (in the executor) after a token refresh."""
+        try:
+            self._callback(dict(token_info))
+        except Exception:  # noqa: BLE001 - never break the SDK call
+            _LOGGER.exception("Cannot store the refreshed Tuya token")
 
 
 def qr_login_start(user_code: str) -> str:
@@ -144,10 +174,18 @@ class TuyaCloud:
         terminal_id: str,
         endpoint: str,
         token_info: dict[str, Any],
+        on_token_refresh: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
-        """Initialize."""
+        """Initialize.
+
+        Tuya rotates the refresh token every time the access token is
+        refreshed: the old one stops working. `on_token_refresh` is called
+        with the new token so it can be stored immediately, otherwise the
+        next start would use a dead token ("1010 token is expired").
+        """
+        listener = _TokenListener(on_token_refresh) if on_token_refresh else None
         self._manager = Manager(
-            TUYA_CLIENT_ID, user_code, terminal_id, endpoint, token_info, None
+            TUYA_CLIENT_ID, user_code, terminal_id, endpoint, token_info, listener
         )
 
     @property
@@ -165,6 +203,10 @@ class TuyaCloud:
     def _get(self, path: str, params: dict | None = None) -> Any:
         try:
             response = self._manager.customer_api.get(path, params)
+        except ApiRequestException as err:
+            if _is_auth_error(err):
+                raise CloudAuthError(str(err)) from err
+            raise CloudError(str(err)) from err
         except Exception as err:  # noqa: BLE001 - SDK raises many kinds
             raise CloudError(str(err)) from err
         if not response or not response.get("success"):

@@ -206,7 +206,11 @@ class TuyaLocalDevice(TuyaBaseDevice):
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._wake_r, self._wake_w = socket.socketpair()
+        # Both ends non-blocking: _poke() runs in the event loop and must never
+        # wait for the worker thread to drain the pipe.
         self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+        self._wake_pending = threading.Event()
         self._thread: threading.Thread | None = None
         self._remove_discovery: Callable[[], None] | None = None
         # worker-thread only
@@ -260,9 +264,13 @@ class TuyaLocalDevice(TuyaBaseDevice):
 
     def _poke(self) -> None:
         self._wake.set()
+        if self._wake_pending.is_set():
+            # A wake-up byte is already waiting: one is enough.
+            return
+        self._wake_pending.set()
         try:
             self._wake_w.send(b"x")
-        except OSError:
+        except OSError:  # includes BlockingIOError (pipe full) and closed socket
             pass
 
     # ---- state -------------------------------------------------------------------
@@ -325,6 +333,7 @@ class TuyaLocalDevice(TuyaBaseDevice):
     def _sleep(self, seconds: float) -> None:
         self._wake.wait(seconds)
         self._wake.clear()
+        self._drain_wake()
 
     def _run(self) -> None:
         delay = RECONNECT_MIN_DELAY
@@ -489,6 +498,9 @@ class TuyaLocalDevice(TuyaBaseDevice):
                 pass
         except (BlockingIOError, OSError):
             pass
+        # Cleared after draining: a poke racing with us leaves at most one
+        # extra byte behind, never a lost wake-up.
+        self._wake_pending.clear()
 
     def _send_commands(self) -> bool:
         """Send queued commands. Returns False if the connection broke."""
